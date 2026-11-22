@@ -72,6 +72,29 @@ niah_multikey_3:
     num_needle_v: 1
     num_needle_q: 1
 
+# niah_multikey_1/2 with word values instead of numbers: keys and values are both
+# adjective-noun words. No words version of multikey_3: with word keys and values it is
+# the same config as niah_multikey_2_words.
+niah_multikey_1_words:
+  task: niah
+  args:
+    type_haystack: essay
+    type_needle_k: words
+    type_needle_v: words
+    num_needle_k: 4
+    num_needle_v: 1
+    num_needle_q: 1
+
+niah_multikey_2_words:
+  task: niah
+  args:
+    type_haystack: needle
+    type_needle_k: words
+    type_needle_v: words
+    num_needle_k: 1
+    num_needle_v: 1
+    num_needle_q: 1
+
 niah_multivalue:
   task: niah
   args:
@@ -99,24 +122,7 @@ vt:
     num_chains: 1
     num_hops: 4
 
-# Multi-chain variable tracking. Only the number of DISTRACTOR chains changes: the
-# query is always the root value of chain 0 and the answer is always that chain's
-# num_hops+1 variables, so the target length is identical to plain vt and the extra
-# chains add disambiguation work rather than more to copy.
-#
-# num_hops stays at 4 on purpose. It is what keeps difficulty constant as the context
-# grows -- at 8192 there are still four hops and the same chain count, only more noise
-# between the links -- which is what makes a score drop from 2048 to 8192 readable as
-# a positional failure rather than a harder problem. Raising num_chains keeps that
-# property; raising num_hops would not.
-#
-# Chain text is cheap, so none of these crowds out the haystack: at a 2048 budget the
-# links are roughly 3% of the context at two chains, 6% at four and 12% at eight.
-#
-# The grid uses vt_2chain and vt_4chain; vt_8chain is kept defined but unselected, like
-# the other catalogue entries here. Note the few-shot example variable_tracking.py
-# prepends to every sample grows with the chain count too (~25% of a 2048 context at
-# four chains, ~31% at eight), which is a second reason to prefer the smaller pair.
+
 vt_2chain:
   task: variable_tracking
   args:

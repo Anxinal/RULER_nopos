@@ -70,7 +70,8 @@ parser.add_argument("--num_hops", type=int, default=4, help='number of hops in e
 parser.add_argument("--add_fewshot", action="store_true", default=False)
 parser.add_argument("--model_template_token", type=int, default=0, help='used for nemo skills, minus num of model template token')
 
-args = parser.parse_args()
+# Lenient on import so derived tasks (vt_with_reassignment.py) can add their own flags.
+args = parser.parse_args() if __name__ == "__main__" else parser.parse_known_args()[0]
 random.seed(args.random_seed)
 np.random.seed(args.random_seed)
 
