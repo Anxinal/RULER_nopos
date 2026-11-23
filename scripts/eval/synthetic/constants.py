@@ -47,3 +47,4 @@ TASKS = {
         'metric_fn': string_match_part,
     },
 }
+TASKS['vt_with_reassignment'] = TASKS['variable_tracking']

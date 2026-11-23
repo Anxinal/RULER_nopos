@@ -49,7 +49,7 @@ TOKENIZER="${TOKENIZER:-gpt2}"
 read -r -a SEEDS <<< "${SEEDS:-96}"
 # Keep in step with run_seed_experiments.sh: these must already be generated.
 read -r -a EVAL_SEQ_LENGTHS <<< "${EVAL_SEQ_LENGTHS:-2048 4096 8192}"
-read -r -a EVAL_TASKS <<< "${EVAL_TASKS:-vt_2chain vt_4chain niah_multikey_1 niah_multikey_2 niah_multikey_3}"
+read -r -a EVAL_TASKS <<< "${EVAL_TASKS:-vt_reassignment niah_multikey_1_words niah_multikey_2_words}"
 
 # Samples predicted and scored per task and length: the first PRED_SAMPLES of each eval
 # file (the files hold 1000). PRED_CHUNK is how many one process handles before the

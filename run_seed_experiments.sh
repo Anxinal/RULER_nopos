@@ -5,10 +5,13 @@
 # Seed sweep on the RULER benchmark: every arm below is trained and evaluated with
 # each of SEEDS, one Slurm job per (arm, seed).
 #
-# Arms (1), see TM_ARMS / OTHER_MODELS:
+# Arms (3), see TM_ARMS / OTHER_MODELS:
+#   causal-future (transformer_mask, no PE, encoder mask CCCCFFFF: 4 causal + 4
+#                  future-only heads)
+#   alibi         (tmodel/alibi: encoder-decoder, symmetric ALiBi bias)
 #   alibi_masked  (tmodel/alibi_masked: encoder-decoder, symmetric ALiBi bias plus
 #                  4 causal + 4 future-only encoder heads)
-# The transformer_mask arms and roformer are still supported: add them back to TM_ARMS /
+# The other transformer_mask arms and roformer are still supported: add them to TM_ARMS /
 # OTHER_MODELS. Every model ties its input and output embeddings (see tmodel/models.py).
 #
 # Pipeline (per arm and seed):
@@ -104,7 +107,7 @@ DROPOUT=0.0
 # point of the experiment, and it is also much cheaper: cost per sample grows with
 # the square of the sequence length in attention.
 TRAIN_SEQ_LENGTHS=(2048)    # seq lengths for training data
-# Samples per task per seq length -- PER TASK, so the seven TRAIN_TASKS generate 224k
+# Samples per task per seq length -- PER TASK, so the three TRAIN_TASKS generate 96k
 # samples (train.py holds 10% of them out for validation). For
 # the QA tasks this exceeds the unique training questions (see QA_HOLDOUT), so each is
 # reused a few times with a different draw of distractor paragraphs.
@@ -200,9 +203,9 @@ done
 #
 # roformer carries its own position encoding (RoPE) and no mask; alibi and alibi_masked
 # carry the ALiBi attention bias (alibi_masked adds its fixed 4C4F encoder head masks).
-# Only alibi_masked runs for now; the transformer_mask arms are off.
-TM_ARMS=()
-OTHER_MODELS=("alibi_masked")
+# Three arms run: causal-future (none CCCCFFFF), alibi and alibi_masked.
+TM_ARMS=("none CCCCFFFF")
+OTHER_MODELS=("alibi" "alibi_masked")
 
 # ${arr[@]+"${arr[@]}"}: an empty array is an unbound-variable error under 'set -u' in
 # bash before 4.4 (macOS ships 3.2), so TM_ARMS=() would otherwise abort here.
@@ -328,10 +331,14 @@ source "${SCRIPT_DIR}/config_tasks.sh"
 # trained at 2048. The train-only slot is where tasks with eval-side confounds belong.
 
 
-TRAIN_TASKS=("niah_single_1" "niah_single_3" "vt" "vt_2chain"
-             "niah_multikey_1" "niah_multikey_2" "niah_multikey_3")
-EVAL_TASKS=("vt_2chain" "vt_4chain"
-            "niah_multikey_1" "niah_multikey_2" "niah_multikey_3")
+# CURRENT SUITE. The notes above describe the previous one. The second (full) stage now
+# trains on the reassignment and word-valued tasks only, and exactly those are scored:
+#   vt_reassignment        2 chains x 4 hops, 2 rounds of cross-chain reassignment
+#   niah_multikey_1_words  niah_multikey_1 with word keys AND word values
+#   niah_multikey_2_words  niah_multikey_2 with word keys AND word values
+# The starter stage (STARTER_TASKS below) is unchanged.
+TRAIN_TASKS=("vt_reassignment" "niah_multikey_1_words" "niah_multikey_2_words")
+EVAL_TASKS=("vt_reassignment" "niah_multikey_1_words" "niah_multikey_2_words")
 
 # Starter curriculum. Each cell first trains STARTER_EPOCHS epochs on STARTER_TASKS only
 # (train_start.py), then continues the same model, AdamW state and LR schedule on
@@ -656,7 +663,7 @@ fetch_corpora() {
     # was missing here, which went unnoticed only because niah_single_2 was always
     # selected alongside it; on a task list with single_3 but not single_2 the corpus
     # was never fetched and generation failed on the missing file.
-    local essay_tasks=" niah_single_2 niah_single_3 niah_multikey_1 niah_multivalue niah_multiquery "
+    local essay_tasks=" niah_single_2 niah_single_3 niah_multikey_1 niah_multikey_1_words niah_multivalue niah_multiquery "
     local want_essay=false want_qa=false
     for t in "${ALL_TASKS[@]}"; do
         case "${essay_tasks}" in *" ${t} "*) want_essay=true ;; esac

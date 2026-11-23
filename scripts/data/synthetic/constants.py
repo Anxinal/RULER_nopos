@@ -52,3 +52,5 @@ TASKS = {
         'answer_prefix': """ Answer:""",
     },
 }
+# vt_with_reassignment.py is variable tracking with the same prompt.
+TASKS['vt_with_reassignment'] = TASKS['variable_tracking']

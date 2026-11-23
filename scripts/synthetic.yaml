@@ -144,6 +144,16 @@ vt_8chain:
     num_chains: 8
     num_hops: 4
 
+# vt_2chain plus reassignment: each round moves one variable of every chain to another
+# chain (vt_with_reassignment.py). The answer is still num_hops+1 variables.
+vt_reassignment:
+  task: vt_with_reassignment
+  args:
+    type_haystack: noise
+    num_chains: 2
+    num_hops: 4
+    reassignment: 2
+
 cwe:
   task: common_words_extraction
   args:
