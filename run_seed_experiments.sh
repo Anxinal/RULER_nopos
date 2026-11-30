@@ -16,8 +16,9 @@
 #
 # Pipeline (per arm and seed):
 #   1. Generate RULER training data   (scripts/data/prepare.py, once, shared)
-#   2. Train with wandb tracking       (train_wandb.py: starter stage on STARTER_TASKS,
-#                                       then the full stage on TRAIN_TASKS)
+#   2. Train with wandb tracking       (train_wandb.py: one from-scratch stage on
+#                                       TRAIN_TASKS; STARTER_EPOCHS>0 re-enables the
+#                                       starter -> full curriculum)
 #   3. Generate RULER eval data       (scripts/data/prepare.py, once, shared)
 #   4. Run predictions                (scripts/pred/call_api.py --server_type tmodel)
 #   5. Compute metrics                (scripts/eval/evaluate.py)
@@ -107,7 +108,7 @@ DROPOUT=0.0
 # point of the experiment, and it is also much cheaper: cost per sample grows with
 # the square of the sequence length in attention.
 TRAIN_SEQ_LENGTHS=(2048)    # seq lengths for training data
-# Samples per task per seq length -- PER TASK, so the three TRAIN_TASKS generate 96k
+# Samples per task per seq length -- PER TASK, so the four TRAIN_TASKS generate 128k
 # samples (train.py holds 10% of them out for validation). For
 # the QA tasks this exceeds the unique training questions (see QA_HOLDOUT), so each is
 # reused a few times with a different draw of distractor paragraphs.
@@ -148,10 +149,10 @@ GRAD_ACCUM=8                # effective batch = BATCH_SIZE * GRAD_ACCUM
 # WARMUP optimizer steps, then LR * sqrt(WARMUP / step).
 LR=1.5e-4
 
-# ~2 starter epochs: the starter stage (niah_single_1, niah_single_2, vt) is 3 tasks x
-# TRAIN_SAMPLES x 0.9 for training = 86,400 samples = 1,350 optimizer steps per epoch at
-# an effective batch of 64. train_start.py sets its own warmup as --starter_warmup_epochs
-# (default 2), which tracks these sizes if they change; this value is for train.py runs.
+# ~1.5 epochs: the single stage trains 4 tasks x TRAIN_SAMPLES x 0.9 = 115,200 samples
+# = 1,800 optimizer steps per epoch at an effective batch of 64. Only used by the
+# from-scratch stage (STARTER_EPOCHS=0); train_start.py sets its own warmup as
+# --starter_warmup_epochs when the starter curriculum is on.
 WARMUP=2700
 
 # Early stopping is off: every run trains all EPOCHS (best.pt is still the epoch with the
@@ -331,24 +332,25 @@ source "${SCRIPT_DIR}/config_tasks.sh"
 # trained at 2048. The train-only slot is where tasks with eval-side confounds belong.
 
 
-# CURRENT SUITE. The notes above describe the previous one. The second (full) stage now
-# trains on the reassignment and word-valued tasks only, and exactly those are scored:
+# CURRENT SUITE. The notes above describe the previous one. Training is a single stage
+# (STARTER_EPOCHS=0 below) on four tasks, of which the first three are scored:
 #   vt_reassignment        2 chains x 4 hops, 2 rounds of cross-chain reassignment
 #   niah_multikey_1_words  niah_multikey_1 with word keys AND word values
 #   niah_multikey_2_words  niah_multikey_2 with word keys AND word values
-# The starter stage (STARTER_TASKS below) is unchanged.
-TRAIN_TASKS=("vt_reassignment" "niah_multikey_1_words" "niah_multikey_2_words")
+#   vt_2chain              2 chains x 4 hops, no reassignment -- train only
+TRAIN_TASKS=("vt_reassignment" "niah_multikey_1_words" "niah_multikey_2_words" "vt_2chain")
 EVAL_TASKS=("vt_reassignment" "niah_multikey_1_words" "niah_multikey_2_words")
 
-# Starter curriculum. Each cell first trains STARTER_EPOCHS epochs on STARTER_TASKS only
-# (train_start.py), then continues the same model, AdamW state and LR schedule on
+# Starter curriculum, OFF by default (STARTER_EPOCHS=0): every cell trains from scratch
+# on TRAIN_TASKS in one stage. With STARTER_EPOCHS>0, each cell first trains
+# STARTER_EPOCHS epochs on STARTER_TASKS only (train_start.py), then continues the same model, AdamW state and LR schedule on
 # TRAIN_TASKS (train_full.py) for up to EPOCHS. Every task of both lists is generated
 # into the one TRAIN_DATA_DIR, and each stage loads only its own list (--starter_tasks /
 # --tasks), so niah_single_2 is seen in the starter stage and never after it. LR warmup
 # is STARTER_WARMUP_EPOCHS starter epochs; WARMUP applies only when STARTER_EPOCHS=0,
 # which trains every cell from scratch on TRAIN_TASKS instead.
 STARTER_TASKS=("niah_single_1" "niah_single_2" "vt")
-STARTER_EPOCHS="${STARTER_EPOCHS:-4}"
+STARTER_EPOCHS="${STARTER_EPOCHS:-0}"
 STARTER_WARMUP_EPOCHS="${STARTER_WARMUP_EPOCHS:-2}"
 
 # Union of the task lists, order preserving; nothing outside these loops should
