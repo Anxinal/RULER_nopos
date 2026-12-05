@@ -803,6 +803,9 @@ def main(args, wandb_run=None, init_state=None):
     stale = 0            # consecutive epochs without a meaningful val improvement
     stop_reason = "epoch cap"
     metrics_path = os.path.join(args.output_dir, "metrics.jsonl")
+    # Continuing a curriculum stage: its wandb steps continue the earlier stages', which
+    # logged to the same wandb run (train_start.py saves where it stopped).
+    step_base = init_state.get("wandb_step", 0) if init_state is not None else 0
 
     for epoch in range(1, args.epochs + 1):
         t0 = time.time()
@@ -813,7 +816,7 @@ def main(args, wandb_run=None, init_state=None):
             amp_dtype=amp_dtype,
             grad_clip=args.grad_clip, log_every=args.log_every,
             lr=args.lr, accum_steps=args.grad_accum,
-            wandb_run=wandb_run, step_offset=(epoch - 1) * len(train_loader))
+            wandb_run=wandb_run, step_offset=step_base + (epoch - 1) * len(train_loader))
         with torch.no_grad():
             val_loss, val_stats = run_epoch(model, val_loader, criterion,
                                             vocab_size, device)
@@ -903,7 +906,8 @@ def main(args, wandb_run=None, init_state=None):
         if wandb_run is not None:
             # Same record as metrics.jsonl, at the step of this epoch's last batch.
             wandb_run.log({f"epoch/{k}": v for k, v in record.items()}
-                          | {"epoch/seconds": elapsed}, step=epoch * len(train_loader))
+                          | {"epoch/seconds": elapsed},
+                          step=step_base + epoch * len(train_loader))
             wandb_run.summary.update(dict(best_val_loss=best_val, best_epoch=best_epoch))
 
         if args.early_stop_patience > 0 and stale >= args.early_stop_patience:

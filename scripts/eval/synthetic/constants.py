@@ -19,6 +19,7 @@ TASK_NAME: {
     'metric_fn': the metric function with input (predictions: [str], references: [[str]]) to compute score.
 }
 """
+import re
 
 
 def string_match_part(preds, refs):
@@ -28,7 +29,14 @@ def string_match_part(preds, refs):
 def string_match_all(preds, refs):
     score = sum([sum([1.0 if r.lower() in pred.lower() else 0.0 for r in ref]) / len(ref) for pred, ref in zip(preds, refs)]) / len(preds) * 100
     return round(score, 2)
-    
+
+def jaccard_similarity(preds, refs):
+    # Predicted set = the uppercase words in the prediction (vt variable names).
+    score = 0.0
+    for pred, ref in zip(preds, refs):
+        p, r = set(re.findall(r"\b[A-Z]+\b", pred)), set(ref)
+        score += len(p & r) / len(p | r)
+    return round(score / len(preds) * 100, 2)
 
 TASKS = {
     'niah': {

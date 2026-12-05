@@ -16,9 +16,9 @@
 #
 # Pipeline (per arm and seed):
 #   1. Generate RULER training data   (scripts/data/prepare.py, once, shared)
-#   2. Train with wandb tracking       (train_wandb.py: one from-scratch stage on
-#                                       TRAIN_TASKS; STARTER_EPOCHS>0 re-enables the
-#                                       starter -> full curriculum)
+#   2. Train with wandb tracking       (train_wandb.py: 3-stage curriculum, starter on
+#                                       STARTER_TASKS, mid on MID_TASKS, then full on
+#                                       TRAIN_TASKS; STARTER_EPOCHS=0 trains from scratch)
 #   3. Generate RULER eval data       (scripts/data/prepare.py, once, shared)
 #   4. Run predictions                (scripts/pred/call_api.py --server_type tmodel)
 #   5. Compute metrics                (scripts/eval/evaluate.py)
@@ -108,7 +108,7 @@ DROPOUT=0.0
 # point of the experiment, and it is also much cheaper: cost per sample grows with
 # the square of the sequence length in attention.
 TRAIN_SEQ_LENGTHS=(2048)    # seq lengths for training data
-# Samples per task per seq length -- PER TASK, so the four TRAIN_TASKS generate 128k
+# Samples per task per seq length -- PER TASK, so the three TRAIN_TASKS generate 96k
 # samples (train.py holds 10% of them out for validation). For
 # the QA tasks this exceeds the unique training questions (see QA_HOLDOUT), so each is
 # reused a few times with a different draw of distractor paragraphs.
@@ -141,7 +141,7 @@ QA_HOLDOUT=2000
 EVAL_SEED=62                # RULER default
 
 # ====================== TRAINING =============================================
-EPOCHS=25
+EPOCHS=15
 BATCH_SIZE=8
 GRAD_ACCUM=8                # effective batch = BATCH_SIZE * GRAD_ACCUM
 
@@ -149,10 +149,9 @@ GRAD_ACCUM=8                # effective batch = BATCH_SIZE * GRAD_ACCUM
 # WARMUP optimizer steps, then LR * sqrt(WARMUP / step).
 LR=1.5e-4
 
-# ~1.5 epochs: the single stage trains 4 tasks x TRAIN_SAMPLES x 0.9 = 115,200 samples
-# = 1,800 optimizer steps per epoch at an effective batch of 64. Only used by the
-# from-scratch stage (STARTER_EPOCHS=0); train_start.py sets its own warmup as
-# --starter_warmup_epochs when the starter curriculum is on.
+# Only used by a from-scratch run (STARTER_EPOCHS=0): with the curriculum on,
+# train_start.py sets the warmup as --starter_warmup_epochs and the later stages
+# continue that schedule.
 WARMUP=2700
 
 # Early stopping is off: every run trains all EPOCHS (best.pt is still the epoch with the
@@ -167,7 +166,7 @@ SRC_LEN=2048                # max encoder tokens during training
 TGT_LEN=128                # max decoder tokens during training
 # Seeds for the sweep; each arm is trained and evaluated once per seed.
 # Override with e.g. SEEDS="1 2 3".
-read -r -a SEEDS <<< "${SEEDS:-96 97}"
+read -r -a SEEDS <<< "${SEEDS:-400 500 600 800}"
 # Longest prompt + answer the decoder-only model must accept: prompts go up to the
 # longest EVAL length, so the default (SRC_LEN + TGT_LEN) would truncate them at 4096 and
 # 8192. The encoder-decoders (transformer_mask, alibi) have no length limit.
@@ -242,115 +241,14 @@ done
 
 # Task list (must match entries in synthetic.yaml)
 source "${SCRIPT_DIR}/config_tasks.sh"
-# An explicit include list, not the full synthetic[@] suite: three variable-tracking
-# configurations, three multi-key needle tasks and one single-needle task. Which of them
-# are trained on and which are scored are two separate lists -- see the split below. Known
-# properties worth keeping in mind when reading results, since each one bears on whether
-# a drop with length is positional:
-#
-#   vt_2chain, vt_4chain  two and four assignment chains in a noise haystack, four
-#                  hops each. Both counts are fixed, so 4x the context is 4x the
-#                  distance between links and nothing else -- the property that makes a
-#                  2048 -> 8192 drop readable as positional. The noise haystack is one
-#                  sentence repeated, so samples come out near-uniform in length and
-#                  batches are barely ragged. The answer is a set of five variable
-#                  names, which resists the answer-prior basin better than a single
-#                  number does. vt_8chain exists in synthetic.yaml and works, but is not
-#                  selected: its few-shot prefix alone eats ~31% of a 2048 context
-#                  against ~25% at four chains and ~21% at two, so the overhead would
-#                  vary more across the pair than the thing being measured.
-#   niah_multikey_1  essay haystack with 4 key/value needles; the query must pick one.
-#                  Needle count is fixed, but the essay is always the corpus prefix, so
-#                  eval at 8192 contains text never seen at the 2048 training length.
-#   niah_multikey_2/3  "needle" haystack: the filler is itself key/value needles, so
-#                  distractor count grows with length. _3 uses uuid keys and values, so
-#                  it also needs long exact copies.
-#
-# qa_1/qa_2 were here and were dropped. Extractive QA draws from a finite question pool
-# (SQuAD ~5.9k answerable, HotpotQA ~7.4k), so 25k samples per task reuse each question
-# several times, and a longer context means more distractor paragraphs rather than more
-# distance -- so a drop with length is not cleanly positional. They are also the only
-# tasks whose sample lengths vary by hundreds of tokens, because qa.py shrinks the
-# haystack per question until it fits; that makes every batch ragged with padding.
-#
-# Two independent lists, the same way the sequence lengths are two independent lists.
-# TRAIN_TASKS is what the model sees, EVAL_TASKS is what it is scored on, and neither is
-# derived from the other. A task therefore sits in one of three places, all deliberate:
-#
-#   both         the normal case: an in-distribution score for a task that was trained
-#   eval only    held out -- scored but never trained, a generalisation probe
-#   train only   curriculum -- shapes the model, but is not a question being asked
-#
-# The eval-only slot gives a generalisation axis orthogonal to length:
-#
-#                        2048 (train len)   4096   8192
-#   vt_2chain (trained)  in-distribution    len    len
-#   vt_4chain (held out) distractors        both   both
-#
-# vt_4chain differs from vt_2chain only in the number of distractor chains -- same hop
-# count, same noise haystack, same five-variable answer, same template -- so a drop from
-# the second row to the first isolates distractor count the way a drop across a row
-# isolates length. Doubling is the smallest step that is still a real change, which
-# keeps the confound small: the few-shot prefix each sample carries grows with the chain
-# count, so a wider gap would vary that overhead alongside the variable being tested. It
-# costs no training time, only the eval data and one prediction pass.
-#
-# The train-only slot holds three CURRICULUM tasks, which shape the model but are not
-# questions being asked. The previous suite was multi-key needles and multi-chain
-# tracking only, and every arm floored at 0.0 on all three needle tasks -- emitting
-# numbers that appear nowhere in the context (297/300, 300/300, 300/300 sampled), which
-# is a copy circuit that never formed rather than one retrieving the wrong needle. The
-# suite before it, which did reach 98-100, contained the easy rungs. Each of these is
-# the trivial step of a ladder whose hard steps are scored, and each isolates ONE axis
-# that a scored task otherwise changes two or three of at once:
-#
-#   niah_single_1  noise haystack, 1 needle, 7-digit answer. The cheapest possible
-#                  example of "the answer is a span of the input" -- somewhere easy for
-#                  the gradient to start.
-#   niah_single_3  essay haystack, 1 needle, UUID answer. The only task here that
-#                  teaches a ~20-token exact copy, which niah_multikey_3 requires and
-#                  nothing else supplies; from niah_single_1 that is a 3-token answer
-#                  becoming a 20-token one. It reached 98-100 in the suite that worked,
-#                  so it is known to be learnable at this size.
-#   vt             1 chain, the same job for following a chain rather than finding a
-#                  span.
-#
-#   needles: niah_single_1 (1 needle)  ->  niah_single_3 (long copy)
-#                                       -> niah_multikey_1/2/3 (pick among distractors)
-#   chains:  vt (1 chain)  ->  vt_2chain (2, scored)  ->  vt_4chain (4, held out)
-#
-# None of the three is scored: each is a column every arm would be expected to pass, and
-# the run is already 6 evaluated task-columns wide. Note the consequence -- vt is
-# RULER's own shipped variable-tracking configuration, so with it unscored NO scored
-# task here is unmodified RULER, and these numbers are not comparable to published ones.
-# Move vt back into EVAL_TASKS if that comparison is wanted.
-#
-# The essay-haystack curriculum task is safe HERE in a way it would not be if scored:
-# niah_single_2/3 were dropped from the scored suite because the essay haystack is
-# always the corpus prefix, so evaluating at 8192 shows text never seen at 2048. That is
-# an evaluation-side confound, and it simply does not arise for a task that is only ever
-# trained at 2048. The train-only slot is where tasks with eval-side confounds belong.
 
+TRAIN_TASKS=("vt_reassignment" "niah_multikey_words")
+EVAL_TASKS=("vt_reassignment" "niah_multikey_words")
 
-# CURRENT SUITE. The notes above describe the previous one. Training is a single stage
-# (STARTER_EPOCHS=0 below) on four tasks, of which the first three are scored:
-#   vt_reassignment        2 chains x 4 hops, 2 rounds of cross-chain reassignment
-#   niah_multikey_1_words  niah_multikey_1 with word keys AND word values
-#   niah_multikey_2_words  niah_multikey_2 with word keys AND word values
-#   vt_2chain              2 chains x 4 hops, no reassignment -- train only
-TRAIN_TASKS=("vt_reassignment" "niah_multikey_1_words" "niah_multikey_2_words" "vt_2chain")
-EVAL_TASKS=("vt_reassignment" "niah_multikey_1_words" "niah_multikey_2_words")
-
-# Starter curriculum, OFF by default (STARTER_EPOCHS=0): every cell trains from scratch
-# on TRAIN_TASKS in one stage. With STARTER_EPOCHS>0, each cell first trains
-# STARTER_EPOCHS epochs on STARTER_TASKS only (train_start.py), then continues the same model, AdamW state and LR schedule on
-# TRAIN_TASKS (train_full.py) for up to EPOCHS. Every task of both lists is generated
-# into the one TRAIN_DATA_DIR, and each stage loads only its own list (--starter_tasks /
-# --tasks), so niah_single_2 is seen in the starter stage and never after it. LR warmup
-# is STARTER_WARMUP_EPOCHS starter epochs; WARMUP applies only when STARTER_EPOCHS=0,
-# which trains every cell from scratch on TRAIN_TASKS instead.
-STARTER_TASKS=("niah_single_1" "niah_single_2" "vt")
-STARTER_EPOCHS="${STARTER_EPOCHS:-0}"
+STARTER_TASKS=("vt" "niah_double_words")
+STARTER_EPOCHS="${STARTER_EPOCHS:-5}"
+MID_TASKS=("vt_2chain" "vt_reassignment_1")
+MID_EPOCHS="${MID_EPOCHS:-5}"
 STARTER_WARMUP_EPOCHS="${STARTER_WARMUP_EPOCHS:-2}"
 
 # Union of the task lists, order preserving; nothing outside these loops should
@@ -363,7 +261,8 @@ _union() {
     echo "${out[@]}"
 }
 if [ "${STARTER_EPOCHS}" -gt 0 ]; then
-    read -r -a TRAIN_DATA_TASKS <<< "$(_union "${TRAIN_TASKS[@]}" "${STARTER_TASKS[@]}")"
+    read -r -a TRAIN_DATA_TASKS <<< "$(_union "${TRAIN_TASKS[@]}" "${STARTER_TASKS[@]}" \
+                                              "${MID_TASKS[@]}")"
 else
     TRAIN_DATA_TASKS=("${TRAIN_TASKS[@]}")
 fi
@@ -400,8 +299,13 @@ echo "  trained and scored  : ${_both[*]:-none}"
 echo "  train only (curric) : ${_train_only[*]:-none}"
 echo "  eval only (held out): ${_eval_only[*]:-none}"
 if [ "${STARTER_EPOCHS}" -gt 0 ]; then
-    echo "  starter stage       : ${STARTER_TASKS[*]} for ${STARTER_EPOCHS} epoch(s)" \
-         "(only there: ${_starter_only[*]:-none})"
+    echo "  starter stage       : ${STARTER_TASKS[*]} for ${STARTER_EPOCHS} epoch(s)"
+    if [ "${MID_EPOCHS}" -gt 0 ]; then
+        echo "  mid stage           : ${MID_TASKS[*]} for ${MID_EPOCHS} epoch(s)"
+    else
+        echo "  mid stage           : off (MID_EPOCHS=0)"
+    fi
+    echo "  curriculum only     : ${_starter_only[*]:-none}"
 else
     echo "  starter stage       : off (STARTER_EPOCHS=0)"
 fi
@@ -665,7 +569,7 @@ fetch_corpora() {
     # was missing here, which went unnoticed only because niah_single_2 was always
     # selected alongside it; on a task list with single_3 but not single_2 the corpus
     # was never fetched and generation failed on the missing file.
-    local essay_tasks=" niah_single_2 niah_single_3 niah_multikey_1 niah_multikey_1_words niah_multivalue niah_multiquery "
+    local essay_tasks=" niah_single_2 niah_single_3 niah_multikey_1 niah_multikey_words niah_multivalue niah_multiquery "
     local want_essay=false want_qa=false
     for t in "${ALL_TASKS[@]}"; do
         case "${essay_tasks}" in *" ${t} "*) want_essay=true ;; esac
@@ -802,10 +706,12 @@ PYCAP
 }
 
 # ====================== PER-EXPERIMENT JOB ====================================
-# The training stages each cell runs, in order: the starter curriculum (starter, then
-# full) or, with STARTER_EPOCHS=0, a single from-scratch run.
+# The training stages each cell runs, in order: the curriculum (starter, mid, full;
+# mid only with MID_EPOCHS>0) or, with STARTER_EPOCHS=0, a single from-scratch run.
 train_stages() {
-    if [ "${STARTER_EPOCHS}" -gt 0 ]; then echo "starter full"; else echo "scratch"; fi
+    if [ "${STARTER_EPOCHS}" -eq 0 ]; then echo "scratch"
+    elif [ "${MID_EPOCHS}" -gt 0 ]; then echo "starter mid full"
+    else echo "starter full"; fi
 }
 
 # Fills TRAIN_CMD with the command for one stage of one cell. Shared by run_experiment
@@ -816,17 +722,26 @@ train_command() {
     TRAIN_CMD=(python "${TRAIN_SCRIPT}"
         --stage        "${stage}"
         --model        "${model}")
-    local tags=("model:${model}" "seed:${seed}" "stage:${stage}")
+    # All stages of one cell log to one wandb run (--run_id, set by the caller in
+    # WANDB_RUN_ID), so the name and tags describe the whole curriculum, not a stage.
+    local tags=("model:${model}" "seed:${seed}" "stages:$(train_stages | tr ' ' '+')")
     local run_name="${EXP_NAME}"
-    if [ "${stage}" = "starter" ]; then run_name+="-starter"; fi
     case "${stage}" in
         starter)
             TRAIN_CMD+=(--starter_tasks "${STARTER_TASKS[@]}"
                         --starter_epochs "${STARTER_EPOCHS}"
                         --starter_warmup_epochs "${STARTER_WARMUP_EPOCHS}")
             ;;
-        full)
+        mid)
             TRAIN_CMD+=(--init_from "${EXP_ROOT}/${EXP_NAME}/starter.pt"
+                        --save_name mid.pt
+                        --starter_tasks "${MID_TASKS[@]}"
+                        --starter_epochs "${MID_EPOCHS}")
+            ;;
+        full)
+            local prev=starter.pt
+            if [ "${MID_EPOCHS}" -gt 0 ]; then prev=mid.pt; fi
+            TRAIN_CMD+=(--init_from "${EXP_ROOT}/${EXP_NAME}/${prev}"
                         --tasks "${TRAIN_TASKS[@]}")
             ;;
         scratch)
@@ -860,7 +775,8 @@ train_command() {
         --group        "${WANDB_GROUP}"
         --run_name     "${run_name}"
         --tags         "${tags[@]}"
-        --mode         "${WANDB_MODE}")
+        --mode         "${WANDB_MODE}"
+        --run_id       "${WANDB_RUN_ID}")
     if [ -n "${WANDB_ENTITY}" ]; then
         TRAIN_CMD+=(--entity "${WANDB_ENTITY}")
     fi
@@ -898,13 +814,25 @@ print(f\"    checkpoint is from epoch {c.get('epoch','?')}, val_loss {c.get('val
     else
         local stage
         for stage in $(train_stages); do
-            # starter.pt is written once, after the last starter epoch, so finding it
-            # means the starter stage finished; a resubmitted job goes straight on.
-            if [ "${stage}" = "starter" ] && ! $RETRAIN && [ -f "${EXP_DIR}/starter.pt" ]; then
-                echo "--- Reusing ${EXP_DIR}/starter.pt (starter stage already completed) ---"
-                continue
+            # starter.pt / mid.pt are written once, after the stage's last epoch, so
+            # finding one means that stage finished; a resubmitted job goes straight on.
+            case "${stage}" in starter|mid)
+                if ! $RETRAIN && [ -f "${EXP_DIR}/${stage}.pt" ]; then
+                    echo "--- Reusing ${EXP_DIR}/${stage}.pt (${stage} stage already completed) ---"
+                    continue
+                fi ;;
+            esac
+            # One wandb run per cell, shared by its stages. The first stage starts a new
+            # one; a later stage resumes the id that stage saved, also after a resubmit
+            # that skipped the stages already done.
+            local id_file="${EXP_DIR}/wandb_run_id"
+            case "${stage}" in starter|scratch) rm -f "${id_file}" ;; esac
+            if [ ! -s "${id_file}" ]; then
+                mkdir -p "${EXP_DIR}"
+                python -c 'import uuid; print(uuid.uuid4().hex[:16])' > "${id_file}"
             fi
-            echo "--- Training: ${stage} stage ---"
+            WANDB_RUN_ID="$(cat "${id_file}")"
+            echo "--- Training: ${stage} stage (wandb run ${WANDB_RUN_ID}) ---"
             train_command "${model}" "${pe}" "${enc_mask}" "${seed}" "${stage}"
             "${TRAIN_CMD[@]}"
         done
@@ -948,7 +876,7 @@ print(f\"    checkpoint is from epoch {c.get('epoch','?')}, val_loss {c.get('val
     # removed once its results exist.
     if ! $KEEP_CHECKPOINTS; then
         # starter.pt too: it carries the AdamW state, so it is ~3x the size of best.pt.
-        rm -f "${CKPT}" "${EXP_DIR}/last.pt" "${EXP_DIR}/starter.pt"
+        rm -f "${CKPT}" "${EXP_DIR}/last.pt" "${EXP_DIR}/starter.pt" "${EXP_DIR}/mid.pt"
         echo "    removed checkpoint (KEEP_CHECKPOINTS=false); results are in ${EXP_ROOT}/results/${EXP_NAME}"
     fi
 
@@ -1029,6 +957,7 @@ for cell in "${EXPERIMENTS[@]}"; do
 
     if $DRY_RUN; then
         echo "[dry-run] ${EXP_NAME}"
+        WANDB_RUN_ID="<id-shared-by-all-stages>"
         for stage in $(train_stages); do
             train_command "${model}" "${pe}" "${enc_mask}" "${seed}" "${stage}"
             printf '    %q' "${TRAIN_CMD[@]}"; echo
@@ -1069,6 +998,7 @@ $(declare -p EXP_ROOT TRAIN_DATA_DIR EVAL_DATA_ROOT TRAIN_SCRIPT MAX_LEN TOKENIZ
              EVAL_SEQ_LENGTHS EVAL_SAMPLES EARLY_STOP_PATIENCE EARLY_STOP_MIN_DELTA \
              EARLY_STOP_MIN_EPOCHS DROPOUT EVAL_SEED QA_HOLDOUT EVAL_TASKS \
              TRAIN_TASKS STARTER_TASKS STARTER_EPOCHS STARTER_WARMUP_EPOCHS \
+             MID_TASKS MID_EPOCHS \
              REPO_DIR SCRIPT_DIR WANDB_PROJECT WANDB_ENTITY WANDB_GROUP WANDB_MODE)
 $(declare -f setup_env)
 $(declare -f _missing_packages)

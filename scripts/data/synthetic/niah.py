@@ -100,6 +100,36 @@ adjs = wonderwords.random_word._get_words_from_text_file("adjectivelist.txt")
 words = [f"{adj}-{noun}" for adj in adjs for noun in nouns]
 words = sorted(list(set(words)))
 
+# Simple words: one word per line, blank lines and duplicates ignored.
+def _load_word_list(filename):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "json", filename)
+    with open(path) as f:
+        return list(dict.fromkeys(line.strip() for line in f if line.strip()))
+
+simple_names = _load_word_list("simple_word_name.txt")
+simple_objects = _load_word_list("simple_word_object.txt")
+
+# When keys and values both come from the simple word lists (niah_multikey_*_words),
+# every key-value pair in a sample, needles and needle-haystack fillers alike, uses a
+# distinct name and a distinct object, so names and objects map one-to-one and each
+# query has exactly one answer.
+SIMPLE_POOLS = {'simple_names': simple_names, 'simple_objects': simple_objects}
+BIJECTIVE = args.type_needle_k in SIMPLE_POOLS and args.type_needle_v in SIMPLE_POOLS
+# The word the prompt and needles use for the values ('simple_objects' reads as 'objects').
+NEEDLE_V_NAME = {'simple_objects': 'objects'}.get(args.type_needle_v, args.type_needle_v)
+if BIJECTIVE and args.num_needle_v != 1:
+    raise ValueError("simple_names/simple_objects needles need num_needle_v=1 to map names to objects one-to-one.")
+
+def sample_bijective_pairs(n):
+    key_pool = SIMPLE_POOLS[args.type_needle_k]
+    value_pool = SIMPLE_POOLS[args.type_needle_v]
+    if n > min(len(key_pool), len(value_pool)):
+        raise ValueError(
+            f"Need {n} distinct {args.type_needle_k} and {args.type_needle_v}, but the word lists "
+            f"hold {len(key_pool)} and {len(value_pool)}."
+        )
+    return list(zip(random.sample(key_pool, n), random.sample(value_pool, n)))
+
 
 # Positions
 DEPTHS = list(np.round(np.linspace(0, 100, num=40, endpoint=True)).astype(int))
@@ -114,6 +144,16 @@ def generate_random_word():
     word = random.choice(words)
     return word
 
+def generate_random_name():
+    if not simple_names:
+        raise ValueError("json/simple_word_name.txt is empty")
+    return random.choice(simple_names)
+
+def generate_random_object():
+    if not simple_objects:
+        raise ValueError("json/simple_word_object.txt is empty")
+    return random.choice(simple_objects)
+
 def generate_random_uuid():
     return str(uuid.UUID(int=random.getrandbits(128), version=4))
 
@@ -124,22 +164,39 @@ def generate_random(type_needle: str):
         return generate_random_word()
     elif type_needle == 'uuids':
         return generate_random_uuid()
+    elif type_needle == 'simple_names':
+        return generate_random_name()
+    elif type_needle == 'simple_objects':
+        return generate_random_object()
     else:
-        raise NotImplementedError(f'{args.type_needle} is not implemented.')
+        raise NotImplementedError(f'{type_needle} is not implemented.')
 
 def generate_input_output(num_haystack):
     keys, values, needles = [], [], []
-    for _ in range(args.num_needle_k):
-        keys.append(generate_random(args.type_needle_k))
-        value = []
-        for _ in range(args.num_needle_v):
-            value.append(generate_random(args.type_needle_v))
+    if BIJECTIVE:
+        num_filler = num_haystack if args.type_haystack == 'needle' else 0
+        pairs = sample_bijective_pairs(args.num_needle_k + num_filler)
+        filler_pairs = pairs[args.num_needle_k:]
+        for key, value in pairs[:args.num_needle_k]:
+            keys.append(key)
+            values.append([value])
             needles.append(needle.format(
-                type_needle_v=args.type_needle_v,
-                key=keys[-1],
-                value=value[-1],
+                type_needle_v=NEEDLE_V_NAME,
+                key=key,
+                value=value,
             ))
-        values.append(value)
+    else:
+        for _ in range(args.num_needle_k):
+            keys.append(generate_random(args.type_needle_k))
+            value = []
+            for _ in range(args.num_needle_v):
+                value.append(generate_random(args.type_needle_v))
+                needles.append(needle.format(
+                    type_needle_v=NEEDLE_V_NAME,
+                    key=keys[-1],
+                    value=value[-1],
+                ))
+            values.append(value)
 
     random.Random(args.random_seed).shuffle(needles)
 
@@ -168,9 +225,15 @@ def generate_input_output(num_haystack):
     else:
         if args.type_haystack == 'noise':
             sentences = [haystack] * num_haystack
+        elif args.type_haystack == 'needle' and BIJECTIVE:
+            sentences = [haystack.format(
+                type_needle_v=NEEDLE_V_NAME,
+                key=key,
+                value=value,
+            ) for key, value in filler_pairs]
         elif args.type_haystack == 'needle':
             sentences = [haystack.format(
-                type_needle_v=args.type_needle_v,
+                type_needle_v=NEEDLE_V_NAME,
                 key=generate_random(args.type_needle_k),
                 value=generate_random(args.type_needle_v),
             ) for _ in range(num_haystack)]
@@ -189,7 +252,7 @@ def generate_input_output(num_haystack):
     query = ', '.join(queries[:-1]) + ', and ' + queries[-1] if len(queries) > 1 else queries[0]
 
     template = args.template
-    type_needle_v = args.type_needle_v
+    type_needle_v = NEEDLE_V_NAME
     if args.num_needle_q * args.num_needle_v == 1:
         template = template.replace('Some', 'A')
         template = template.replace('are all', 'is')
@@ -221,6 +284,23 @@ def generate_samples(num_samples: int, max_seq_length: int, save_dir: str, incre
     if args.type_haystack != 'essay' and args.max_seq_length < 4096:
         incremental = 5
 
+    # Bijective needle haystacks can hold at most as many filler pairs as the word lists
+    # have unused words. Fail loudly rather than emit samples shorter than max_seq_length.
+    capacity = None
+    if BIJECTIVE and args.type_haystack == 'needle':
+        capacity = min(len(SIMPLE_POOLS[args.type_needle_k]), len(SIMPLE_POOLS[args.type_needle_v])) - args.num_needle_k
+        too_small = capacity < incremental
+        if not too_small:
+            full_text, _ = generate_input_output(capacity)
+            full_tokens = len(TOKENIZER.text_to_tokens(full_text)) + tokens_to_generate
+            too_small = full_tokens <= max_seq_length
+        if too_small:
+            raise ValueError(
+                f"The simple word lists allow only {max(capacity, 0)} filler pairs, which cannot fill "
+                f"max_seq_length={max_seq_length}; add more words to json/simple_word_name.txt "
+                f"and json/simple_word_object.txt."
+            )
+
     # Estimate tokens per question to determine reasonable upper bound
     sample_input_text, _ = generate_input_output(incremental)
     sample_tokens = len(TOKENIZER.text_to_tokens(sample_input_text))
@@ -233,6 +313,8 @@ def generate_samples(num_samples: int, max_seq_length: int, save_dir: str, incre
     # Binary search for optimal haystack size
     lower_bound = incremental
     upper_bound = max(estimated_max_questions, incremental * 2)  # Ensure upper_bound is reasonable
+    if capacity is not None:
+        upper_bound = min(upper_bound, capacity)
 
     optimal_num_haystack = None
 

@@ -56,7 +56,17 @@ def main(args, wandb_run=None):
     tokenizer = train.build_tokenizer(args.tokenizer)
     vocab_size = len(tokenizer)
     pad_id = tokenizer.pad_token_id
-    model = train.build_model_from_args(args, vocab_size, pad_id).to(device)
+    model = train.build_model_from_args(args, vocab_size, pad_id)
+    # --init_from: a middle curriculum stage, continuing an earlier stage's checkpoint
+    # (weights, AdamW state, schedule and warmup) on its own task list.
+    init_state = None
+    if args.init_from:
+        import train_full
+        init_state = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        train_full.check_compatible(args, init_state["args"])
+        model.load_state_dict(init_state["model"])
+        log.info("Continuing from %s", args.init_from)
+    model.to(device)
     log.info("Model: %.1fM params | %s",
              sum(p.numel() for p in model.parameters()) / 1e6, model.description)
 
@@ -68,15 +78,23 @@ def main(args, wandb_run=None):
     steps_per_epoch = math.ceil(len(train_loader) / args.grad_accum)
     optimizer, scheduler, warmup = train.build_optimizer(
         args, model, len(train_loader), args.starter_epochs,
-        warmup=max(1, round(args.starter_warmup_epochs * steps_per_epoch)))
+        warmup=(init_state["warmup"] if init_state is not None
+                else max(1, round(args.starter_warmup_epochs * steps_per_epoch))))
+    if init_state is not None:
+        optimizer.load_state_dict(init_state["optimizer"])
+        scheduler.load_state_dict(init_state["scheduler"])
     criterion = nn.CrossEntropyLoss(ignore_index=pad_id)
     amp_dtype, scaler = train.resolve_precision(args, device)
 
     os.makedirs(args.output_dir, exist_ok=True)
-    with open(os.path.join(args.output_dir, "config_starter.json"), "w") as f:
+    stem = os.path.splitext(args.save_name)[0]   # "starter", or e.g. "mid"
+    with open(os.path.join(args.output_dir, f"config_{stem}.json"), "w") as f:
         json.dump(vars(args), f, indent=2)
-    metrics_path = os.path.join(args.output_dir, "starter_metrics.jsonl")
+    metrics_path = os.path.join(args.output_dir, f"{stem}_metrics.jsonl")
 
+    # The wandb step continues from the stage this one continues (0 for the starter), so
+    # all curriculum stages share one wandb run with one unbroken x-axis.
+    step_base = init_state.get("wandb_step", 0) if init_state is not None else 0
     val_loss = float("nan")
     for epoch in range(1, args.starter_epochs + 1):
         t0 = time.time()
@@ -85,7 +103,7 @@ def main(args, wandb_run=None):
             optimizer=optimizer, scheduler=scheduler, scaler=scaler,
             amp_dtype=amp_dtype, grad_clip=args.grad_clip, log_every=args.log_every,
             lr=args.lr, accum_steps=args.grad_accum,
-            wandb_run=wandb_run, step_offset=(epoch - 1) * len(train_loader))
+            wandb_run=wandb_run, step_offset=step_base + (epoch - 1) * len(train_loader))
         with torch.no_grad():
             # fp32, as train.main validates, so the two stages' val losses compare.
             val_loss, val_stats = train.run_epoch(model, val_loader, criterion,
@@ -107,19 +125,20 @@ def main(args, wandb_run=None):
         with open(metrics_path, "a") as f:
             f.write(json.dumps(record) + "\n")
         if wandb_run is not None:
-            wandb_run.log({f"starter/{k}": v for k, v in record.items()},
-                          step=epoch * len(train_loader))
+            wandb_run.log({f"{stem}/{k}": v for k, v in record.items()},
+                          step=step_base + epoch * len(train_loader))
 
     # The LAST state, not the best: the full stage continues this exact optimizer and
     # schedule, and AdamW moments from a later step do not belong with earlier weights.
-    path = os.path.join(args.output_dir, "starter.pt")
+    path = os.path.join(args.output_dir, args.save_name)
     torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
                     scheduler=scheduler.state_dict(), warmup=warmup,
                     starter_epochs=args.starter_epochs,
                     starter_tasks=list(args.starter_tasks), val_loss=val_loss,
+                    wandb_step=step_base + args.starter_epochs * len(train_loader),
                     args=vars(args), vocab_size=vocab_size, pad_token_id=pad_id),
                path)
-    log.info("Starter stage done: val_loss %.4f after %d optimizer steps. Saved %s",
+    log.info("Stage done: val_loss %.4f after %d optimizer steps. Saved %s",
              val_loss, scheduler.last_epoch, path)
     return path
 
@@ -134,6 +153,12 @@ def add_starter_args(p):
                         "for both stages: train_full.py continues this schedule.")
     g.add_argument("--starter_tasks", nargs="+", default=list(STARTER_TASKS),
                    help="Task directories under --data_dir to train on. Each must exist.")
+    g.add_argument("--init_from", default=None,
+                   help="Continue an earlier stage's checkpoint instead of starting fresh "
+                        "(a middle curriculum stage). Its warmup replaces "
+                        "--starter_warmup_epochs.")
+    g.add_argument("--save_name", default="starter.pt",
+                   help="Checkpoint file written to --output_dir at the end of the stage.")
 
 
 def parse_args():

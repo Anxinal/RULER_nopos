@@ -11,6 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+niah_double_words:
+  task: niah 
+  args:
+    type_haystack: noise
+    type_needle_k: simple_names
+    type_needle_v: simple_objects
+    num_needle_k: 2
+    num_needle_v: 1
+    num_needle_q: 1
 
 niah_single_1:
   task: niah
@@ -72,28 +81,18 @@ niah_multikey_3:
     num_needle_v: 1
     num_needle_q: 1
 
-# niah_multikey_1/2 with word values instead of numbers: keys and values are both
-# adjective-noun words. No words version of multikey_3: with word keys and values it is
-# the same config as niah_multikey_2_words.
-niah_multikey_1_words:
+
+niah_multikey_words:
   task: niah
   args:
     type_haystack: essay
-    type_needle_k: words
-    type_needle_v: words
-    num_needle_k: 4
+    type_needle_k: simple_names
+    type_needle_v: simple_objects
+    num_needle_k: 16
     num_needle_v: 1
     num_needle_q: 1
 
-niah_multikey_2_words:
-  task: niah
-  args:
-    type_haystack: needle
-    type_needle_k: words
-    type_needle_v: words
-    num_needle_k: 1
-    num_needle_v: 1
-    num_needle_q: 1
+
 
 niah_multivalue:
   task: niah
@@ -153,6 +152,15 @@ vt_reassignment:
     num_chains: 2
     num_hops: 4
     reassignment: 2
+
+# vt_reassignment with one round: the middle curriculum stage.
+vt_reassignment_1:
+  task: vt_with_reassignment
+  args:
+    type_haystack: noise
+    num_chains: 2
+    num_hops: 4
+    reassignment: 1
 
 cwe:
   task: common_words_extraction
