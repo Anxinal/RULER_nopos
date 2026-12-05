@@ -95,6 +95,7 @@ def main(args, wandb_run=None):
     # The wandb step continues from the stage this one continues (0 for the starter), so
     # all curriculum stages share one wandb run with one unbroken x-axis.
     step_base = init_state.get("wandb_step", 0) if init_state is not None else 0
+    score_probe = train.build_score_probe(train_loader.dataset)
     val_loss = float("nan")
     for epoch in range(1, args.starter_epochs + 1):
         t0 = time.time()
@@ -122,6 +123,9 @@ def main(args, wandb_run=None):
                       opt_steps=train_stats["n_opt_steps"],
                       skipped_steps=train_stats["n_skipped_steps"],
                       zero_grad_steps=train_stats["n_zero_grad"])
+        if score_probe:
+            record.update(train.score_epoch(model, score_probe, train_loader.dataset.dataset,
+                                            args.batch_size, device, amp_dtype))
         with open(metrics_path, "a") as f:
             f.write(json.dumps(record) + "\n")
         if wandb_run is not None:

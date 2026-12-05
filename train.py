@@ -53,6 +53,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import time
 
@@ -107,6 +108,7 @@ class RulerDataset(Dataset):
         self.bos_id = tokenizer.bos_token_id
         self.eos_id = tokenizer.eos_token_id
         self.samples = []
+        self.meta = []      # (task, gold outputs) per sample, for the epoch score
 
         n_missing_prefix = 0
         per_task = collections.Counter()
@@ -127,6 +129,7 @@ class RulerDataset(Dataset):
                             n_missing_prefix += 1
                         prompt, answer = self._build_pair(item["input"] + prefix, outputs)
                         self.samples.append((prompt, answer))
+                        self.meta.append((task, outputs))
                         per_task[task] += 1
 
         missing = sorted(set(tasks or ()) - set(per_task))
@@ -251,6 +254,79 @@ def ruler_collate(batch, pad_id=0):
         src[i, : s.size(0)] = s
         tgt[i, : t.size(0)] = t
     return src, tgt
+
+
+# ------------------------------------------------------------------
+# Per-epoch task score
+# ------------------------------------------------------------------
+
+# Training samples per task scored by greedy generation after every epoch (the same ones
+# each epoch). 0 turns the score off; -1 scores the whole training split.
+EPOCH_SCORE_SAMPLES = 500
+
+_SCRIPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts")
+
+
+@functools.lru_cache(maxsize=None)
+def _task_metric(task):
+    """The metric evaluate.py applies to *task*: its synthetic.yaml family's metric_fn."""
+    import importlib.util
+    import yaml
+    # Loaded by path: scripts/data/synthetic/constants.py has the same module name.
+    spec = importlib.util.spec_from_file_location(
+        "eval_synthetic_constants",
+        os.path.join(_SCRIPTS_DIR, "eval", "synthetic", "constants.py"))
+    constants = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(constants)
+    with open(os.path.join(_SCRIPTS_DIR, "synthetic.yaml")) as f:
+        family = (yaml.safe_load(f).get(task) or {}).get("task")
+    return constants.TASKS.get(family, {}).get("metric_fn", constants.string_match_all)
+
+
+def build_score_probe(train_subset):
+    """Per task, the fixed training-split indices to score each epoch (None: no score)."""
+    base = getattr(train_subset, "dataset", None)
+    if EPOCH_SCORE_SAMPLES == 0 or not isinstance(base, RulerDataset):
+        return None
+    by_task = collections.defaultdict(list)
+    for i in train_subset.indices:          # random_split's seeded random order
+        by_task[base.meta[i][0]].append(i)
+    n = None if EPOCH_SCORE_SAMPLES < 0 else EPOCH_SCORE_SAMPLES
+    return {task: idx[:n] for task, idx in sorted(by_task.items())}
+
+
+@torch.no_grad()
+def score_epoch(model, probe, base_ds, batch_size, device, amp_dtype):
+    """Score *probe* by greedy generation the way the eval pipeline scores predictions.
+
+    Same answer cap as run_seed_experiments.sh (longest gold answer + 16 tokens), same
+    decoding as pred/model_wrappers.py, same cleaning and per-task metric as
+    eval/evaluate.py. Returns ``score/<task>``, ``score/mean`` (over tasks) and
+    ``score_seconds``.
+    """
+    t0 = time.time()
+    model.eval()
+    tok = base_ds.tokenizer
+    out = {}
+    for task, indices in probe.items():
+        items = [base_ds[i] for i in indices]
+        cap = max(t.size(0) - 2 for _, t in items) + 16      # tgt is BOS + answer + EOS
+        preds = []
+        for b in range(0, len(items), batch_size):
+            src, _ = ruler_collate(items[b:b + batch_size], pad_id=base_ds.pad_id)
+            with torch.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
+                ids = model.generate(src.to(device), cap, base_ds.bos_id, base_ds.eos_id)
+            for row in ids[:, 1:].tolist():
+                text = tok.decode(row, skip_special_tokens=True).strip()
+                preds.append(re.sub(r"[\x00-\x1f]", "\n", text).strip())
+        out[f"score/{task}"] = _task_metric(task)(preds, [base_ds.meta[i][1] for i in indices])
+    out["score/mean"] = sum(out.values()) / len(out)
+    out["score_seconds"] = time.time() - t0
+    log.info("  score on training samples: %s | mean %.1f (%.0fs)",
+             " | ".join(f"{task} {out[f'score/{task}']:.1f} (n={len(idx)})"
+                        for task, idx in probe.items()),
+             out["score/mean"], out["score_seconds"])
+    return out
 
 
 class ChunkedTextDataset(Dataset):
@@ -806,6 +882,7 @@ def main(args, wandb_run=None, init_state=None):
     # Continuing a curriculum stage: its wandb steps continue the earlier stages', which
     # logged to the same wandb run (train_start.py saves where it stopped).
     step_base = init_state.get("wandb_step", 0) if init_state is not None else 0
+    score_probe = build_score_probe(train_loader.dataset)
 
     for epoch in range(1, args.epochs + 1):
         t0 = time.time()
@@ -901,6 +978,9 @@ def main(args, wandb_run=None, init_state=None):
                       skipped_steps=train_stats["n_skipped_steps"],
                       zero_grad_steps=train_stats["n_zero_grad"],
                       scaler_scale=train_stats["scale"])
+        if score_probe:
+            record.update(score_epoch(model, score_probe, train_loader.dataset.dataset,
+                                      args.batch_size, device, amp_dtype))
         with open(metrics_path, "a") as f:
             f.write(json.dumps(record) + "\n")
         if wandb_run is not None:
