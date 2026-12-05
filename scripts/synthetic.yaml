@@ -21,6 +21,17 @@ niah_double_words:
     num_needle_v: 1
     num_needle_q: 1
 
+# niah_double_words with 5 name/object pairs (one-to-one, from the simple word lists).
+niah_5_words:
+  task: niah
+  args:
+    type_haystack: noise
+    type_needle_k: simple_names
+    type_needle_v: simple_objects
+    num_needle_k: 5
+    num_needle_v: 1
+    num_needle_q: 1
+
 niah_single_1:
   task: niah
   args:

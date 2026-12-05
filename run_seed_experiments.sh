@@ -247,7 +247,7 @@ EVAL_TASKS=("vt_reassignment" "niah_multikey_words")
 
 STARTER_TASKS=("vt" "niah_double_words")
 STARTER_EPOCHS="${STARTER_EPOCHS:-5}"
-MID_TASKS=("vt_2chain" "vt_reassignment_1")
+MID_TASKS=("vt_2chain" "vt_reassignment_1" "niah_5_words")
 MID_EPOCHS="${MID_EPOCHS:-5}"
 STARTER_WARMUP_EPOCHS="${STARTER_WARMUP_EPOCHS:-2}"
 
@@ -735,14 +735,15 @@ train_command() {
         mid)
             TRAIN_CMD+=(--init_from "${EXP_ROOT}/${EXP_NAME}/starter.pt"
                         --save_name mid.pt
-                        --starter_tasks "${MID_TASKS[@]}"
+                        --starter_tasks "${STARTER_TASKS[@]}" "${MID_TASKS[@]}"
                         --starter_epochs "${MID_EPOCHS}")
             ;;
         full)
-            local prev=starter.pt
-            if [ "${MID_EPOCHS}" -gt 0 ]; then prev=mid.pt; fi
+            # Each stage keeps training on every earlier stage's tasks.
+            local prev=starter.pt earlier=("${STARTER_TASKS[@]}")
+            if [ "${MID_EPOCHS}" -gt 0 ]; then prev=mid.pt; earlier+=("${MID_TASKS[@]}"); fi
             TRAIN_CMD+=(--init_from "${EXP_ROOT}/${EXP_NAME}/${prev}"
-                        --tasks "${TRAIN_TASKS[@]}")
+                        --tasks "${earlier[@]}" "${TRAIN_TASKS[@]}")
             ;;
         scratch)
             TRAIN_CMD+=(--tasks "${TRAIN_TASKS[@]}")
